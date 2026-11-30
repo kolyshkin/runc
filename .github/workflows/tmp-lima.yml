@@ -1,0 +1,134 @@
+# TEMPORARY, DO NOT MERGE: run lima jobs only, dump installed RPMs.
+name: tmp-lima
+on:
+  push:
+    branches:
+      - tmp-lima-*
+permissions:
+  contents: read
+env:
+  LIBPATHRS_VERSION: "0.2.6"
+  CGO_CFLAGS: -g -O2 -Werror
+  RUNC_ALLOW_UNSAFE_TESTS: yes
+  RUN_TESTS: yes
+jobs:
+  lima:
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [seq, clone]
+        # A failure in fedora-rawhide should not block merging PRs
+        template: [almalinux-8, almalinux-9, centos-stream-10, fedora, experimental/fedora-rawhide]
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - uses: lima-vm/lima-actions/setup@55627e31b78637bf254a8b2a14da8ea7d12564e5 # v1.1.0
+      id: lima-actions-setup
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/lima
+        key: lima-${{ steps.lima-actions-setup.outputs.version }}-${{ matrix.template }}
+
+    - name: "Start VM"
+      # --plain is set to disable file sharing, port forwarding, built-in containerd, etc. for faster start up
+      #
+      # CPUs: min(4, host CPU cores)
+      # RAM:  min(4 GiB, half of host memory)
+      # Disk: 100 GiB
+      run: limactl start --plain --name=default template:${{ matrix.template }}
+
+    - name: "Initialize VM"
+      run: |
+        set -eux -o pipefail
+        limactl cp -r . default:/tmp/runc
+        lima sudo /tmp/runc/script/setup_host.sh
+
+    - name: "Show guest info"
+      run: |
+        set -eux -o pipefail
+        lima uname -a
+        lima systemctl --version
+        lima df -T
+        lima cat /etc/os-release
+        lima go version
+        lima sestatus
+        lima rpm -q container-selinux
+
+    - name: "Check config"
+      run: lima /tmp/runc/script/check-config.sh
+
+    # NOTE the execution environment lacks a terminal, needed for
+    # some integration tests. So we use `ssh -tt` command to fake a terminal.
+    - name: "Clone VM"
+      if: matrix.mode == 'clone'
+      run: |
+        set -eux -o pipefail
+        lima uname -r
+        ssh -F ~/.lima/default/ssh.config -tt lima-default sudo -i make -C /tmp/runc runc test-binaries
+        # /tmp can be tmpfs, and the VM is about to be rebooted.
+        lima sudo sh -c '/tmp/runc/tests/integration/get-images.sh >/dev/null && cp -a /tmp/runc /var/tmp/runc && sync'
+        time limactl stop default
+        time limactl clone -y default rootless
+        ls -ls ~/.lima/default ~/.lima/rootless
+        SECONDS=0
+        limactl start -y default > start1.log 2>&1 & p1=$!
+        limactl start -y rootless > start2.log 2>&1 & p2=$!
+        rc=0; wait $p1 || rc=1; wait $p2 || rc=1
+        echo "both VMs started (rc=$rc) after ${SECONDS}s"
+        tail -n 20 start1.log start2.log
+        [ "$rc" -eq 0 ]
+        for vm in default rootless; do
+          limactl shell $vm sudo sh -c 'rm -rf /tmp/runc && cp -a /var/tmp/runc /tmp/runc'
+          limactl shell $vm uname -r
+          limactl shell $vm systemctl show -p Version
+          limactl shell $vm nproc
+        done
+        free -m
+
+    - name: "Run tests"
+      env:
+        TEMPLATE: ${{ matrix.template }}
+        MODE: ${{ matrix.mode }}
+      run: |
+        t() { # vm, label, make args...
+          local vm=$1 label=$2 start=$SECONDS rc=0
+          shift 2
+          echo "=== $label"
+          ssh -F ~/.lima/"$vm"/ssh.config -tt "lima-$vm" "sudo -i make -C /tmp/runc $*" || rc=$?
+          echo "@@@ $label: rc=$rc $((SECONDS - start))s"
+          return $rc
+        }
+        root() {
+          local rc=0
+          t default "unit" localunittest || rc=1
+          t default "root systemd" localintegration RUNC_USE_SYSTEMD=yes || rc=1
+          t default "root fs" localintegration || rc=1
+          return $rc
+        }
+        rootless() {
+          local rc=0
+          # systemd driver for rootless needs cgroup v2.
+          if [ "$TEMPLATE" != "almalinux-8" ]; then
+            t "$1" "rootless systemd" localrootlessintegration RUNC_USE_SYSTEMD=yes || rc=1
+          fi
+          t "$1" "rootless fs" localrootlessintegration || rc=1
+          return $rc
+        }
+        SECONDS=0 rc1=0 rc2=0
+        if [ "$MODE" = clone ]; then
+          root > root.log 2>&1 & p1=$!
+          rootless rootless > rootless.log 2>&1 & p2=$!
+          wait $p1 || rc1=$?
+          wait $p2 || rc2=$?
+        else
+          root > root.log 2>&1 || rc1=$?
+          rootless default > rootless.log 2>&1 || rc2=$?
+        fi
+        cat root.log rootless.log
+        echo "@@@ total: root rc=$rc1 rootless rc=$rc2 ${SECONDS}s"
+        [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ]
